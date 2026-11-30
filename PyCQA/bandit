@@ -1,0 +1,174 @@
+import argparse
+import ast
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import List
+
+
+@dataclass
+class ScaleThresholds:
+    """Thresholds that detect when coarse scale separation breaks down."""
+    max_gradient: float = 0.35       # Steep spatial gradient across adjacent cells
+    max_local_variance: float = 0.08 # High sub-grid fluctuation relative to coarse block
+    max_boundary_flux: float = 0.50  # Strong flux jump across domain boundary
+
+
+@dataclass
+class EngineDiagnostics:
+    """Record of coupling and breakdown checks at each time step."""
+    step: int
+    max_gradient: float
+    max_subgrid_variance: float
+    boundary_flux: float
+    breakdown_triggered: bool
+    reasons: List[str] = field(default_factory=list)
+
+
+@dataclass
+class SecurityFinding:
+    rule_id: str
+    severity: str
+    confidence: str
+    line: int
+    message: str
+    code_snippet: str
+
+
+class BanditASTSecurityTool:
+    """
+    AST-based static security scanner inspired by PyCQA/bandit's AST node
+    inspection pipeline, integrated with ScaleThresholds risk evaluation.
+    """
+
+    WEAK_HASHES = {"md5", "sha1"}
+    DANGEROUS_CALLS = {"eval", "exec", "compile", "__import__"}
+    PICKLE_MODULES = {"pickle", "cPickle", "shelve", "marshal"}
+    SUBPROCESS_MODULES = {"subprocess", "os", "popen2"}
+
+    def __init__(self, thresholds: ScaleThresholds | None = None) -> None:
+        self.thresholds = thresholds or ScaleThresholds()
+
+    def scan_source(self, source: str, filename: str = "<string>") -> List[SecurityFinding]:
+        tree = ast.parse(source, filename=filename)
+        lines = source.splitlines()
+        findings: List[SecurityFinding] = []
+
+        for node in ast.walk(tree):
+            line_no = getattr(node, "lineno", 0)
+            snippet = lines[line_no - 1].strip() if 0 < line_no <= len(lines) else ""
+
+            if isinstance(node, ast.Call):
+                # Dynamic execution calls (eval, exec, compile, __import__)
+                if isinstance(node.func, ast.Name) and node.func.id in self.DANGEROUS_CALLS:
+                    findings.append(
+                        SecurityFinding(
+                            rule_id="B102/B307",
+                            severity="HIGH",
+                            confidence="HIGH",
+                            line=line_no,
+                            message=f"Use of dynamic execution primitive `{node.func.id}`.",
+                            code_snippet=snippet,
+                        )
+                    )
+
+                # Weak hash algorithms (hashlib.md5 / hashlib.sha1)
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "hashlib"
+                    and node.func.attr.lower() in self.WEAK_HASHES
+                ):
+                    findings.append(
+                        SecurityFinding(
+                            rule_id="B303",
+                            severity="MEDIUM",
+                            confidence="HIGH",
+                            line=line_no,
+                            message=f"Use of weak hash algorithm `hashlib.{node.func.attr}`.",
+                            code_snippet=snippet,
+                        )
+                    )
+
+                # Unsafe deserialization (pickle / cPickle / marshal / shelve)
+                if isinstance(node.func, ast.Attribute) and node.func.attr in {"loads", "load", "Unpickler"}:
+                    if isinstance(node.func.value, ast.Name) and node.func.value.id in self.PICKLE_MODULES:
+                        findings.append(
+                            SecurityFinding(
+                                rule_id="B301",
+                                severity="MEDIUM",
+                                confidence="HIGH",
+                                line=line_no,
+                                message=f"Potentially unsafe deserialization via `{node.func.value.id}.{node.func.attr}`.",
+                                code_snippet=snippet,
+                            )
+                        )
+
+                # Shell / command execution (shell=True or os.system / os.popen)
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in self.SUBPROCESS_MODULES
+                    and node.func.attr in {"system", "popen", "Popen", "run", "call", "check_output"}
+                ):
+                    shell_true = any(
+                        kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+                        for kw in node.keywords
+                    )
+                    if node.func.attr in {"system", "popen"} or shell_true:
+                        findings.append(
+                            SecurityFinding(
+                                rule_id="B602/B605",
+                                severity="HIGH",
+                                confidence="HIGH",
+                                line=line_no,
+                                message=f"Command execution risk in `{node.func.value.id}.{node.func.attr}`.",
+                                code_snippet=snippet,
+                            )
+                        )
+
+        return findings
+
+    def scan_path(self, target: Path) -> List[tuple[str, SecurityFinding]]:
+        results: List[tuple[str, SecurityFinding]] = []
+        files = [target] if target.is_file() else sorted(target.rglob("*.py"))
+
+        for py_file in files:
+            try:
+                source = py_file.read_text(encoding="utf-8")
+                for finding in self.scan_source(source, filename=str(py_file)):
+                    results.append((str(py_file), finding))
+            except (OSError, SyntaxError) as exc:
+                results.append(
+                    (
+                        str(py_file),
+                        SecurityFinding(
+                            rule_id="PARSE_ERR",
+                            severity="LOW",
+                            confidence="HIGH",
+                            line=0,
+                            message=f"Could not parse file: {exc}",
+                            code_snippet="",
+                        ),
+                    )
+                )
+        return results
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="AST-based Python security audit CLI.")
+    parser.add_argument("target", type=Path, help="Python file or directory to scan.")
+    args = parser.parse_args()
+
+    scanner = BanditASTSecurityTool()
+    findings = scanner.scan_path(args.target)
+
+    for filepath, item in findings:
+        print(
+            f"{filepath}:{item.line} [{item.rule_id}] "
+            f"({item.severity}/{item.confidence}) {item.message} -> {item.code_snippet}"
+        )
+    print(f"Total findings: {len(findings)}")
+
+
+if __name__ == "__main__":
+    main()
